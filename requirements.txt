@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+pydantic>=2
+pydantic-settings
+sqlalchemy>=2
+sqlglot
+pandas
+streamlit
+plotly
+tenacity
+python-dotenv
+pytest
