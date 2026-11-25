@@ -12,6 +12,7 @@ from app.config import Settings
 from app.llm import (
     FakeLLMClient,
     LLMAuthError,
+    LLMError,
     ProviderLLMClient,
     TransientLLMError,
 )
@@ -213,3 +214,41 @@ def test_provider_missing_config_raises_value_error() -> None:
     client = ProviderLLMClient(_settings(llm_provider="gemini"), retry_wait_s=0.0)
     with pytest.raises(ValueError, match="GEMINI_API_KEY"):
         client.generate_text("hello")
+
+
+def test_provider_gemini_strips_models_prefix_and_surfaces_safe_404_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_urls: list[str] = []
+
+    def fake_post_ok(url: str, json: Any, headers: dict[str, str], timeout: float) -> DummyResponse:
+        captured_urls.append(url)
+        return DummyResponse(
+            200,
+            {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]},
+        )
+
+    monkeypatch.setattr(requests, "post", fake_post_ok)
+    cfg = _settings(
+        llm_provider="gemini",
+        gemini_api_key="secret-gem-key",
+        gemini_model="models/test-gemini-model",
+    )
+    client = ProviderLLMClient(cfg, retry_wait_s=0.0)
+    assert client.generate_text("ping") == "OK"
+    assert captured_urls[0].endswith("/v1beta/models/test-gemini-model:generateContent")
+
+    def fake_post_404(url: str, json: Any, headers: dict[str, str], timeout: float) -> DummyResponse:
+        return DummyResponse(
+            404,
+            {"error": {"message": "models/bad is not found; key=secret-gem-key"}},
+        )
+
+    monkeypatch.setattr(requests, "post", fake_post_404)
+    with pytest.raises(LLMError) as exc_info:
+        client.generate_text("ping")
+    msg = str(exc_info.value)
+    assert "HTTP 404" in msg
+    assert "models/bad is not found" in msg
+    assert "secret-gem-key" not in msg
+    assert "[REDACTED]" in msg

@@ -194,7 +194,9 @@ class ProviderLLMClient(BaseStructuredLLM):
         if status == 429 or status >= 500:
             raise TransientLLMError(f"{provider} transient HTTP error ({status}).")
         if status >= 400:
-            raise LLMError(f"{provider} request rejected (HTTP {status}).")
+            detail = self._safe_error_detail(response)
+            suffix = f": {detail}" if detail else "."
+            raise LLMError(f"{provider} request rejected (HTTP {status}){suffix}")
 
         try:
             data = response.json()
@@ -203,6 +205,32 @@ class ProviderLLMClient(BaseStructuredLLM):
         if not isinstance(data, dict):
             raise TransientLLMError(f"{provider} returned unexpected JSON payload.")
         return data
+
+    def _safe_error_detail(self, response: requests.Response) -> str:
+        """Extract a short, secret-scrubbed error message from an error response."""
+        try:
+            payload = response.json()
+        except ValueError:
+            return ""
+        if not isinstance(payload, dict):
+            return ""
+        err = payload.get("error")
+        if isinstance(err, dict):
+            raw_msg = err.get("message")
+        elif isinstance(err, str):
+            raw_msg = err
+        else:
+            raw_msg = payload.get("message")
+        if not isinstance(raw_msg, str):
+            return ""
+
+        msg = " ".join(raw_msg.split())
+        for secret in (self.settings.gemini_api_key, self.settings.openai_api_key):
+            if secret is not None:
+                val = secret.get_secret_value()
+                if val:
+                    msg = msg.replace(val, "[REDACTED]")
+        return msg[:200]
 
     def _call_gemini(
         self,
@@ -214,7 +242,7 @@ class ProviderLLMClient(BaseStructuredLLM):
     ) -> str:
         assert self.settings.gemini_api_key is not None
         assert self.settings.gemini_model is not None
-        model = self.settings.gemini_model
+        model = self.settings.gemini_model.strip().removeprefix("models/")
         url = (
             "https://generativelanguage.googleapis.com/v1beta/"
             f"models/{model}:generateContent"
