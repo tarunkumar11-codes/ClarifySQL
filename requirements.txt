@@ -10,3 +10,4 @@ plotly
 tenacity
 python-dotenv
 pytest
+google-genai
