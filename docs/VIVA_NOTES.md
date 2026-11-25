@@ -203,3 +203,70 @@ and known limitations as each milestone is built.
   them as equivalent.
 - `ClarifyEngine` handles single-turn clarification (1 clarification round per
   question) rather than multi-turn nested follow-up clarifications.
+
+
+---
+
+## Milestone 4: FastAPI Backend, Plotly Charts & Streamlit Chat UI
+
+### What Was Built
+- `app/viz/charts.py`: Automatic Plotly chart selector (`build_chart`) producing
+  line charts for temporal columns, bar charts for categorical groupings (top
+  15), scatter plots for multi-numeric outputs, and returning `None` for scalar
+  or non-numeric tables.
+- `app/api/main.py`: FastAPI application (`create_app`, `app`) exposing
+  `GET /health`, `GET /api/schema`, `POST /api/ask` (supporting both `clarify`
+  and `baseline` modes), and `POST /api/clarify`, backed by a bounded
+  server-side `_PendingClarificationStore` (`session_id` -> pending options).
+- `app/ui/streamlit_app.py`: Streamlit chat UI (`streamlit run
+  app/ui/streamlit_app.py`) with sidebar mode toggle (`ClarifySQL` vs
+  `Baseline`), `Offline Demo Mode (FakeLLM)` toggle for reliable live demos,
+  schema viewer, clickable preview-backed clarification cards, SQL expander,
+  data table, and Plotly charts.
+- `tests/test_charts.py` & `tests/test_api.py`: Automated tests covering chart
+  selection and all FastAPI endpoints via `TestClient`.
+
+### Why Each Design Choice Was Made
+1. **Server-side `_PendingClarificationStore` keyed by `session_id`**: Instead of
+   having the browser send back `chosen_option.sql` on `/api/clarify` (which a
+   client could tamper with), the API stores the `ClarificationPrompt`
+   server-side and pops it once resolved. `SafeExecutor` also still validates
+   every final SQL via `sqlglot`.
+2. **`create_app(...)` factory pattern**: Parameterizing `settings`, `schema`,
+   `llm`, and `executor` lets `uvicorn app.api.main:app` load `.env` defaults
+   while `tests/test_api.py` runs fast offline `TestClient` tests against a
+   temporary seeded DB and `FakeLLMClient`.
+3. **Offline Demo Mode in Streamlit**: External free-tier LLM APIs can rate-limit
+   or return HTTP 503 during a live college viva. An explicit sidebar toggle
+   switches to `create_demo_llm()` while still running real `sqlglot` validation
+   and real `mode=ro` SQLite execution on `data/shop.db`.
+4. **Heuristic chart selection in `app/viz/charts.py`**: Checking data types and
+   date-like column names deterministically picks line/bar/scatter charts
+   without needing another LLM call.
+
+### Likely Examiner Questions & Answers
+1. **Q: Why does `/api/clarify` accept a `session_id` and `option_id` instead of
+   receiving the SQL string from the frontend?**
+   **A:** Accepting raw SQL from a client would let a user bypass prompt/engine
+   controls. Keeping `ClarificationPrompt` on the server keyed by a random
+   `session_id` (and re-running `validate_sql` in `SafeExecutor`) prevents
+   client-side SQL tampering.
+2. **Q: How does your app decide when to show a Plotly chart vs. only a table?**
+   **A:** `build_chart()` returns `None` for empty results, single-row scalars
+   (like `COUNT(*)`), or text-only results. When 2+ rows and a numeric column
+   exist, it chooses a line chart for date/month columns, a bar chart for
+   categories, or a scatter plot for two numeric columns.
+3. **Q: Can the Streamlit UI work independently of the FastAPI server?**
+   **A:** Yes. Streamlit calls `ClarifyEngine` directly in-process (one command
+   for demos), while FastAPI (`app/api/main.py`) exposes the same engine over
+   REST for external clients and automated API testing.
+
+### Known Limitations (M4)
+- `_PendingClarificationStore` lives in process memory (max 500 entries), so
+  restarting the FastAPI server clears unresolved clarification sessions and
+  multi-worker deployments would need Redis/SQLite session storage.
+- `streamlit_app.py` UI interactions themselves are not browser-automated in
+  pytest; `test_api.py` verifies `create_demo_llm()`, `ClarifyEngine`, and the
+  FastAPI routes, while the Streamlit UI should be manually smoke-tested.
+- FastAPI binds no authentication middleware in this prototype (intended for
+  local/localhost viva use).

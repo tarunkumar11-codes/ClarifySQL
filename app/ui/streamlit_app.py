@@ -1,0 +1,430 @@
+"""Streamlit chat interface for ClarifySQL with preview-based clarification.
+
+Run from the project root:
+    streamlit run app/ui/streamlit_app.py
+"""
+
+from __future__ import annotations
+
+import re
+
+import pandas as pd
+import streamlit as st
+
+from app.baseline import run_baseline
+from app.config import Settings, get_settings
+from app.db.schema_reader import DatabaseSchema, read_schema
+from app.engine import ClarifyEngine, PipelineResponse
+from app.llm import FakeLLMClient, LLMClient, create_llm_client
+from app.safety import SafeExecutor
+from app.safety.executor import ExecutionResult
+from app.viz import build_chart
+
+SAMPLE_QUESTIONS: tuple[str, ...] = (
+    "What are total sales?",
+    "How many orders in Mumbai?",
+    "Show monthly net sales",
+    "How many customers are there?",
+)
+
+
+_USER_Q_RE = re.compile(
+    r"<untrusted_user_question>\s*(.*?)\s*</untrusted_user_question>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _extract_user_question(prompt: str) -> str:
+    """Return only the text inside <untrusted_user_question> tags, lowercased."""
+    match = _USER_Q_RE.search(prompt)
+    return (match.group(1) if match else prompt).lower()
+
+
+def create_demo_llm() -> FakeLLMClient:
+    """Offline demo LLM handler for viva/offline showcase against shop.db."""
+
+    def _handler(prompt: str, sys_prompt: str, temp: float, json_mode: bool) -> dict:
+        lower_prompt = _extract_user_question(prompt)
+
+        if "Candidate framing" in sys_prompt:
+            if "mumbai" in lower_prompt:
+                if "standard_business" in sys_prompt:
+                    return {
+                        "can_answer": True,
+                        "interpretation": "Orders placed by customers living in Mumbai (customers.city)",
+                        "sql": (
+                            "SELECT COUNT(*) AS order_count FROM orders o "
+                            "JOIN customers c ON o.customer_id = c.customer_id "
+                            "WHERE c.city = 'Mumbai'"
+                        ),
+                    }
+                return {
+                    "can_answer": True,
+                    "interpretation": "Orders shipped to Mumbai (orders.shipping_city)",
+                    "sql": (
+                        "SELECT COUNT(*) AS order_count FROM orders "
+                        "WHERE shipping_city = 'Mumbai'"
+                    ),
+                }
+
+            if "monthly" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "interpretation": "Monthly net sales (fulfilled orders)",
+                    "sql": (
+                        "SELECT substr(order_date, 1, 7) AS month, "
+                        "ROUND(SUM(net_amount), 2) AS net_sales "
+                        "FROM orders WHERE status IN ('completed', 'delivered') "
+                        "GROUP BY month ORDER BY month"
+                    ),
+                }
+
+            if "customers" in lower_prompt and "how many" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "interpretation": "Total count of customers",
+                    "sql": "SELECT COUNT(*) AS total_customers FROM customers",
+                }
+
+            if "sales" in lower_prompt or "revenue" in lower_prompt:
+                if "standard_business" in sys_prompt:
+                    return {
+                        "can_answer": True,
+                        "interpretation": "Net sales (after discount) for completed & delivered orders",
+                        "sql": (
+                            "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                            "WHERE status IN ('completed', 'delivered')"
+                        ),
+                    }
+                if "broad_inclusive" in sys_prompt:
+                    return {
+                        "can_answer": True,
+                        "interpretation": "Gross order value across all orders",
+                        "sql": "SELECT ROUND(SUM(gross_amount), 2) AS total_sales FROM orders",
+                    }
+                return {
+                    "can_answer": True,
+                    "interpretation": "Net sales broken down by order status",
+                    "sql": (
+                        "SELECT status, ROUND(SUM(net_amount), 2) AS net_sales "
+                        "FROM orders GROUP BY status ORDER BY net_sales DESC"
+                    ),
+                }
+
+            return {
+                "can_answer": False,
+                "interpretation": "",
+                "sql": "",
+            }
+
+        if "You detect ambiguity" in sys_prompt:
+            if "mumbai" in lower_prompt:
+                return {
+                    "is_ambiguous": True,
+                    "ambiguity_type": "entity_scope",
+                    "reason": "'Mumbai' could mean customer home city or shipping destination.",
+                    "clarifying_question": "Which Mumbai filter did you mean?",
+                }
+            if "sales" in lower_prompt and "monthly" not in lower_prompt:
+                return {
+                    "is_ambiguous": True,
+                    "ambiguity_type": "metric",
+                    "reason": "'Total sales' can mean fulfilled net revenue, gross value, or per-status totals.",
+                    "clarifying_question": "Which definition of sales should I calculate?",
+                }
+            return {
+                "is_ambiguous": False,
+                "ambiguity_type": "none",
+                "reason": "",
+                "clarifying_question": "",
+            }
+
+        if "You rewrite ambiguous database questions" in sys_prompt:
+            return {"rewritten_question": prompt.split("Chosen clarification:")[-1].strip()}
+
+        if "You are a precise Text-to-SQL generator" in sys_prompt or "Text-to-SQL assistant" in sys_prompt:
+            if "gross" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": "SELECT ROUND(SUM(gross_amount), 2) AS total_sales FROM orders",
+                    "reasoning": "Gross order value across all orders.",
+                }
+            if "broken down" in lower_prompt or "status" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": (
+                        "SELECT status, ROUND(SUM(net_amount), 2) AS net_sales "
+                        "FROM orders GROUP BY status ORDER BY net_sales DESC"
+                    ),
+                    "reasoning": "Net sales grouped by order status.",
+                }
+            if "shipped to mumbai" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": "SELECT COUNT(*) AS order_count FROM orders WHERE shipping_city = 'Mumbai'",
+                    "reasoning": "Orders shipped to Mumbai.",
+                }
+            if "living in mumbai" in lower_prompt or "customers.city" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": (
+                        "SELECT COUNT(*) AS order_count FROM orders o "
+                        "JOIN customers c ON o.customer_id = c.customer_id "
+                        "WHERE c.city = 'Mumbai'"
+                    ),
+                    "reasoning": "Orders placed by customers in Mumbai.",
+                }
+            if "monthly" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": (
+                        "SELECT substr(order_date, 1, 7) AS month, "
+                        "ROUND(SUM(net_amount), 2) AS net_sales "
+                        "FROM orders WHERE status IN ('completed', 'delivered') "
+                        "GROUP BY month ORDER BY month"
+                    ),
+                    "reasoning": "Monthly fulfilled net sales.",
+                }
+            return {
+                "can_answer": True,
+                "sql": (
+                    "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                    "WHERE status IN ('completed', 'delivered')"
+                ),
+                "reasoning": "Net sales for completed and delivered orders.",
+            }
+
+        if "You explain SQL query results" in sys_prompt:
+            return {
+                "summary": (
+                    "Here are the verified read-only results from the database, "
+                    "along with the generated SQL and visualization below."
+                )
+            }
+
+        return {"can_answer": False, "sql": "", "reasoning": "Unsupported prompt."}
+
+    return FakeLLMClient(handler=lambda p, s, t, j: _handler(p, s, t, j))
+
+
+@st.cache_resource
+def load_schema_and_executor(db_url: str, max_rows: int, timeout_s: int) -> tuple[DatabaseSchema, SafeExecutor]:
+    """Load and cache the database schema and read-only SafeExecutor."""
+    schema = read_schema(db_url, sample_limit=3)
+    executor = SafeExecutor(
+        db_url,
+        allowed_tables=schema.table_names,
+        max_rows=max_rows,
+        query_timeout_s=timeout_s,
+    )
+    return schema, executor
+
+
+def _render_answer(resp: PipelineResponse, key_prefix: str) -> None:
+    st.markdown(resp.explanation or "Query completed.")
+    if resp.effective_question != resp.original_question:
+        st.caption(f"Rewritten question: *{resp.effective_question}*")
+
+    if resp.execution is not None:
+        df = pd.DataFrame(resp.execution.rows)
+        if not df.empty:
+            st.dataframe(df, use_container_width=True)
+            fig = build_chart(resp.execution)
+            if fig is not None:
+                st.plotly_chart(fig, use_container_width=True, key=f"chart_{key_prefix}")
+        else:
+            st.info("Query returned 0 rows.")
+
+    if resp.sql:
+        with st.expander("Executed SQL (read-only & sqlglot-validated)"):
+            st.code(resp.sql, language="sql")
+
+
+def _render_clarification(
+    resp: PipelineResponse,
+    engine: ClarifyEngine,
+    msg_idx: int,
+) -> None:
+    clar = resp.clarification
+    if clar is None:
+        return
+    st.markdown(f"**{clar.question}**")
+    st.caption(
+        f"Ambiguity type: `{clar.ambiguity_type}` | "
+        f"Detected by: `{resp.ambiguity_detected_by}` — {clar.reason}"
+    )
+
+    for opt in clar.options:
+        with st.container(border=True):
+            col_info, col_btn = st.columns([3, 1])
+            with col_info:
+                st.markdown(f"**{opt.label}**")
+                st.caption(f"Preview: {opt.preview.summary_text}")
+                if opt.preview.sample_rows:
+                    st.dataframe(
+                        pd.DataFrame(opt.preview.sample_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+            with col_btn:
+                if st.button(
+                    "Select",
+                    key=f"clarify_{msg_idx}_{opt.option_id}",
+                    use_container_width=True,
+                ):
+                    with st.spinner("Rewriting question and executing final query..."):
+                        resolved = engine.resolve_clarification(
+                            resp.original_question, opt
+                        )
+                    st.session_state.messages.append(
+                        {"role": "user", "content": f"Selected: {opt.label}"}
+                    )
+                    st.session_state.messages.append(
+                        {"role": "assistant", "response": resolved}
+                    )
+                    st.rerun()
+
+
+def _run_question(
+    question: str,
+    *,
+    mode: str,
+    engine: ClarifyEngine,
+    schema: DatabaseSchema,
+    llm: LLMClient,
+    executor: SafeExecutor,
+    max_rows: int,
+) -> PipelineResponse:
+    if mode == "Baseline (No Clarification)":
+        base = run_baseline(
+            question,
+            schema=schema,
+            llm=llm,
+            executor=executor,
+            max_rows=max_rows,
+        )
+        status_map = {
+            "ok": "answered",
+            "unanswerable": "unanswerable",
+            "rejected": "rejected",
+            "error": "error",
+        }
+        exec_res = (
+            ExecutionResult(
+                sql=base.validated_sql,
+                columns=base.columns,
+                rows=base.rows,
+                row_count=base.row_count,
+                truncated=base.truncated,
+            )
+            if base.status == "ok"
+            else None
+        )
+        return PipelineResponse(
+            status=status_map[base.status],
+            original_question=question,
+            effective_question=question,
+            sql=base.validated_sql or base.raw_sql,
+            execution=exec_res,
+            explanation=base.reasoning,
+            error=base.error,
+        )
+    return engine.ask(question)
+
+
+def main() -> None:
+    """Render the ClarifySQL Streamlit chat application."""
+    st.set_page_config(page_title="ClarifySQL", page_icon="🔎", layout="wide")
+    st.title("ClarifySQL")
+    st.caption("Ask database questions safely with execution-based ambiguity previews.")
+
+    settings: Settings = get_settings()
+    schema, executor = load_schema_and_executor(
+        settings.db_url, settings.max_rows, settings.query_timeout_s
+    )
+
+    with st.sidebar:
+        st.header("Settings")
+        mode = st.radio(
+            "Pipeline Mode",
+            ["ClarifySQL (Ambiguity + Previews)", "Baseline (No Clarification)"],
+        )
+        offline_demo = st.checkbox(
+            "Offline Demo Mode (FakeLLM)",
+            value=False,
+            help="Use deterministic offline responses against data/shop.db without calling a live LLM API.",
+        )
+        if st.button("Clear Chat"):
+            st.session_state.messages = []
+            st.rerun()
+
+        st.divider()
+        st.subheader("Sample Questions")
+        for sample_q in SAMPLE_QUESTIONS:
+            if st.button(sample_q, use_container_width=True):
+                st.session_state.pending_question = sample_q
+
+        st.divider()
+        with st.expander("Database Schema"):
+            for table in schema.tables:
+                cols = ", ".join(c.name for c in table.columns)
+                st.markdown(f"**{table.name}**: `{cols}`")
+
+    llm: LLMClient = create_demo_llm() if offline_demo else create_llm_client(settings)
+    engine = ClarifyEngine(
+        schema=schema,
+        llm=llm,
+        executor=executor,
+        max_rows=settings.max_rows,
+    )
+
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+
+    for idx, msg in enumerate(st.session_state.messages):
+        with st.chat_message(msg["role"]):
+            if msg["role"] == "user":
+                st.markdown(msg["content"])
+                continue
+            resp: PipelineResponse = msg["response"]
+            if resp.status == "answered":
+                _render_answer(resp, key_prefix=str(idx))
+            elif resp.status == "needs_clarification":
+                _render_clarification(resp, engine, msg_idx=idx)
+            elif resp.status == "unanswerable":
+                st.warning(resp.error or "Question cannot be answered from this schema.")
+            elif resp.status == "rejected":
+                st.error(f"Blocked by SQL safety validator: {resp.error}")
+            else:
+                st.error(resp.error or "An error occurred while running the query.")
+
+    user_input = st.chat_input("Ask a question about the e-commerce database...")
+    queued = st.session_state.pop("pending_question", None)
+    prompt_text = user_input or queued
+
+    if prompt_text:
+        st.session_state.messages.append({"role": "user", "content": prompt_text})
+        with st.spinner("Analyzing question and checking interpretations..."):
+            try:
+                response = _run_question(
+                    prompt_text,
+                    mode=mode,
+                    engine=engine,
+                    schema=schema,
+                    llm=llm,
+                    executor=executor,
+                    max_rows=settings.max_rows,
+                )
+            except ValueError as exc:
+                response = PipelineResponse(
+                    status="error",
+                    original_question=prompt_text,
+                    effective_question=prompt_text,
+                    error=str(exc),
+                )
+        st.session_state.messages.append({"role": "assistant", "response": response})
+        st.rerun()
+
+
+if __name__ == "__main__":
+    main()
