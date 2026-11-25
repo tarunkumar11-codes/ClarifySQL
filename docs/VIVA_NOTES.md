@@ -118,3 +118,88 @@ and known limitations as each milestone is built.
 - PostgreSQL read-only execution (`_execute_postgresql_ro`) uses standard SQLAlchemy + `SET TRANSACTION READ ONLY` and was not tested against a live PostgreSQL server in M2 (only SQLite `mode=ro` was executed in tests).
 - `validate_sql` rejects all SQL comments (`--`, `/* */`), so legitimate queries containing explanatory SQL comments from an LLM would be rejected rather than stripped.
 - `SafeExecutor` enforces `LIMIT` on the outermost query; subqueries without `LIMIT` are still bounded by `query_timeout_s`.
+
+
+---
+
+## Milestone 3: Core Clarification Engine (Features A + B)
+
+### What Was Built
+- `app/engine/models.py`: Pydantic v2 contracts (`CandidateSQLOutput`,
+  `CandidateExecution`, `AmbiguityJudgment`, `PreviewData`,
+  `ClarificationOption`, `ClarificationPrompt`, `QueryRewriteOutput`,
+  `FinalSQLOutput`, `ResultExplanationOutput`, `PipelineResponse`).
+- `app/engine/candidates.py`: Multi-variant candidate SQL generator
+  (`standard_business` at `t=0.0`, `broad_inclusive` at `t=0.3`,
+  `alternative_scope` at `t=0.5`) that validates and runs every candidate
+  through `SafeExecutor`.
+- `app/engine/comparator.py`: Result normalizer & SHA-256 signature builder
+  (`compute_result_signature`, `group_distinct_results`) that ignores cosmetic
+  column aliases, rounds floats to 2 decimal places, and canonicalizes row
+  order when no `ORDER BY` is present.
+- `app/engine/ambiguity.py`: Combines execution result disagreement with
+  structured LLM judgment (`judge_ambiguity`), and builds `ClarificationPrompt`
+  options with grounded `PreviewData` (`build_preview`,
+  `build_clarification_prompt`).
+- `app/engine/rewriter.py`: Rewrites ambiguous questions after user choice
+  (`rewrite_question`), generates final SQL (`generate_final_sql`), and
+  produces plain-English summaries (`explain_result`).
+- `app/engine/orchestrator.py`: `ClarifyEngine` coordinating `ask()`,
+  `resolve_clarification()`, and `resolve_by_option_id()`.
+- `tests/test_engine.py`: Offline end-to-end tests with `FakeLLMClient` against
+  a seeded SQLite `shop.db`, plus `docs/REFERENCES.md`.
+
+### Why Each Design Choice Was Made
+1. **Execution-based ambiguity detection (Feature A)**: LLMs can be
+   overconfident when asked "is this ambiguous?" in text alone. Generating 3
+   prompt/temperature variants, executing them read-only, and comparing their
+   actual result sets catches real semantic differences (e.g., `gross_amount`
+   vs `net_amount`, `customers.city` vs `orders.shipping_city`) even when the
+   LLM initially reports `is_ambiguous=False`, while collapsing syntactically
+   different SQLs that return the same data into one option.
+2. **Outcome-grounded previews (Feature B)**: Each `ClarificationOption`
+   attaches `PreviewData` directly from `ExecutionResult.rows` (never
+   LLM-invented preview numbers), letting non-technical users pick between
+   interpretations by seeing concrete sample rows and totals.
+3. **Aliasing- and order-insensitive signature comparison**: `SELECT COUNT(*)
+   AS total` and `SELECT COUNT(*) AS cnt` produce the same business answer.
+   Hashing normalized row-value tuples (sorted when `ORDER BY` is absent) avoids
+   spurious clarifications over column alias differences.
+4. **Resilient fallback on explanation / rewrite LLM errors**: If a transient
+   LLM error hits during `explain_result` or `rewrite_question`, the engine
+   falls back gracefully to a deterministic summary or the already-validated
+   chosen SQL rather than discarding valid results—while never bypassing
+   `SQLValidationError`.
+
+### Likely Examiner Questions & Answers
+1. **Q: How does your system avoid bothering the user when two candidate SQLs
+   look different in text (e.g. different aliases or join order) but mean the
+   same thing?**
+   **A:** `compute_result_signature()` executes both queries safely and hashes
+   the normalized result rows without column alias keys (sorting rows when
+   `ORDER BY` is absent). Identical execution outcomes collapse into one
+   `distinct_group`, so the user gets the answer immediately with no
+   clarification prompt.
+2. **Q: Why combine LLM judgment WITH result disagreement?**
+   **A:** Result disagreement proves two interpretations return different data
+   (objective signal), while `judge_ambiguity()` names the ambiguity type
+   (`metric`, `time_window`, `entity_scope`, `status_filter`, etc.) and writes a
+   clear clarifying question for the user. When the two disagree, actual result
+   disagreement still surfaces the options.
+3. **Q: Could executing 3 candidate SQLs expose the database to injection?**
+   **A:** No—`generate_and_execute_candidates()` routes every single candidate
+   through `SafeExecutor.execute()`, which runs `validate_sql()` (`sqlglot` AST
+   + allow-list + enforced `LIMIT`) and executes on a `mode=ro` connection with
+   a timeout. Any malicious candidate raises `SQLValidationError` and is
+   discarded.
+
+### Known Limitations (M3)
+- Running 3 candidate generations + ambiguity judgment + explanation adds LLM
+  latency (~4–5 structured calls for an ambiguous query, vs. 1 call for
+  baseline), which is why M6 benchmarks both accuracy and latency/call tradeoff.
+- `compute_result_signature()` rounds floats to 2 decimal places and hashes
+  values; if two different interpretations happen by coincidence to yield the
+  exact same numeric total on a tiny dataset, execution comparison will treat
+  them as equivalent.
+- `ClarifyEngine` handles single-turn clarification (1 clarification round per
+  question) rather than multi-turn nested follow-up clarifications.
