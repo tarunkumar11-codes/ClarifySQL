@@ -82,3 +82,39 @@ and known limitations as each milestone is built.
 - `schema_reader.py` currently reads all tables and columns; very large
   databases with hundreds of tables would later need table-pruning before
   prompting.
+
+
+---
+
+## Milestone 2: SQL Safety Validator, Read-Only Executor & Baseline Text-to-SQL
+
+### What Was Built
+- `app/safety/validator.py`: `sqlglot`-based AST & token validator (`validate_sql`) enforcing:
+  - Single statement only (rejects multiple statements or stray semicolons)
+  - Read-only `SELECT` / set operations (`UNION`, `INTERSECT`, `EXCEPT`) only
+  - Deep AST scan blocking DML/DDL/system constructs (`Insert`, `Update`, `Delete`, `Drop`, `Alter`, `Create`, `Attach`, `Pragma`, `Command`, `Merge`, `Into`) and dangerous functions (`load_extension`, `pragma_*`)
+  - Comment-trick rejection via `sqlglot` token `.comments` inspection (flags `--` and `/* */` without rejecting `--` inside string literals)
+  - Table allow-list check (permitting local `WITH` CTE aliases while blocking `sqlite_master`, `sqlite_schema`, cross-DB qualifiers, and unlisted tables)
+  - Enforced `LIMIT <= max_rows`
+- `app/safety/executor.py`: `SafeExecutor` combining `validate_sql` with read-only connections (`file:...?mode=ro` SQLite URI + `set_progress_handler` deadline timeout, and `SET TRANSACTION READ ONLY` + `statement_timeout` for PostgreSQL) plus row capping.
+- `app/baseline/text_to_sql.py`: Single-shot `run_baseline` pipeline (no clarification) wrapping user questions in `<untrusted_user_question>` tags, validating via `sqlglot`, and executing via `SafeExecutor`.
+- `tests/test_safety.py` & `tests/test_baseline.py`: Unit tests covering valid queries, `LIMIT` clamping, destructive SQL, stacked queries, comment bypasses, system table probes, physical `mode=ro` write rejection, timeout interruption, and prompt-injection resistance.
+
+### Why Each Design Choice Was Made
+1. **AST + Token validation with `sqlglot` instead of regex blacklists**: Regexes are trivially bypassed with comments (`SEL/**/ECT`), whitespace, or subqueries. Tokenizing and walking the parsed `sqlglot` AST catches nested DML/DDL, hidden comments, and non-allow-listed tables reliably.
+2. **Defense in depth (AST validation + `mode=ro` URI)**: Even if a parser edge case ever slipped past `validate_sql`, SQLite's OS/VFS-level `mode=ro` flag physically refuses any write operation (`attempt to write a readonly database`).
+3. **`sqlite3.set_progress_handler` for query timeouts**: SQLite's `connect(timeout=...)` only waits on file locks, not CPU-bound queries like runaway recursive CTEs. Checking a monotonic deadline inside `set_progress_handler` aborts slow queries mid-execution.
+4. **Separate single-shot baseline module**: Keeping `app/baseline/` independent of the clarification engine lets M6's ClarifyBench-IN evaluation compare baseline vs. clarification cleanly on identical schemas and executors.
+
+### Likely Examiner Questions & Answers
+1. **Q: Why do you need BOTH `sqlglot` validation AND a read-only database connection?**
+   **A:** They protect against different threats. `mode=ro` prevents data modification, while `sqlglot` additionally prevents reading unauthorized/system tables (`sqlite_master`), multi-statement injection, comment tricks, and unbounded result dumps (by enforcing `LIMIT`).
+2. **Q: How do you handle `WITH` CTEs without breaking the table allow-list?**
+   **A:** `validate_sql` collects all CTE names from `stmt.find_all(exp.CTE)` and permits references to those local CTE aliases while still verifying that every real base table inside the CTEs and main query is in `allowed_tables` with no `db`/`catalog` qualifier.
+3. **Q: Why doesn't `validate_sql` reject string literals containing `--`?**
+   **A:** Using `sqlglot.tokenize` and inspecting `token.comments` relies on the SQL lexer rather than raw substring matching, so legitimate data values like `'A--B'` inside quotes pass while actual SQL comments (`-- ...` or `/* ... */`) are blocked.
+
+### Known Limitations (M2)
+- PostgreSQL read-only execution (`_execute_postgresql_ro`) uses standard SQLAlchemy + `SET TRANSACTION READ ONLY` and was not tested against a live PostgreSQL server in M2 (only SQLite `mode=ro` was executed in tests).
+- `validate_sql` rejects all SQL comments (`--`, `/* */`), so legitimate queries containing explanatory SQL comments from an LLM would be rejected rather than stripped.
+- `SafeExecutor` enforces `LIMIT` on the outermost query; subqueries without `LIMIT` are still bounded by `query_timeout_s`.
