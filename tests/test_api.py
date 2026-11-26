@@ -17,6 +17,7 @@ from app.db.seed import seed_database
 from app.engine import ClarifyEngine
 from app.llm import FakeLLMClient
 from app.safety import SafeExecutor
+from app.storage import MetadataStore
 from app.ui.streamlit_app import create_demo_llm
 
 
@@ -56,6 +57,16 @@ class _RouterTestClient:
                     return _RouteResponse(exc.status_code, {"detail": exc.detail})
                 if isinstance(result, BaseModel):
                     return _RouteResponse(200, result.model_dump(mode="json"))
+                if isinstance(result, list):
+                    return _RouteResponse(
+                        200,
+                        [
+                            item.model_dump(mode="json")
+                            if isinstance(item, BaseModel)
+                            else item
+                            for item in result
+                        ],
+                    )
                 return _RouteResponse(200, result)
         raise AssertionError(f"Route not found: {method} {path}")
 
@@ -73,11 +84,13 @@ def _make_test_client(tmp_path: Path) -> _RouterTestClient:
     cfg = Settings(_env_file=None, db_url=db_url, max_rows=50, query_timeout_s=5)
     schema = read_schema(db_url, sample_limit=2)
     executor = SafeExecutor.from_settings(cfg, allowed_tables=schema.table_names)
+    meta_store = MetadataStore(tmp_path / "meta.db")
     app = create_app(
         settings=cfg,
         schema=schema,
         llm=create_demo_llm(),
         executor=executor,
+        metadata_store=meta_store,
     )
     return _RouterTestClient(app)
 
@@ -178,3 +191,36 @@ def test_demo_llm_runs_with_clarify_engine_for_clear_and_ambiguous(
     assert ambig.status == "needs_clarification"
     assert ambig.clarification is not None
     assert len(ambig.clarification.options) == 2
+
+    fy_hinglish = engine.ask("FY 2025 ki total bikri kitna hai?")
+    assert fy_hinglish.status == "needs_clarification"
+    assert fy_hinglish.normalized_question is not None
+    assert fy_hinglish.fiscal_year_ambiguity is True
+    assert fy_hinglish.clarification is not None
+    assert fy_hinglish.clarification.ambiguity_type == "fiscal_year"
+
+
+def test_glossary_and_feedback_endpoints(tmp_path: Path) -> None:
+    client = _make_test_client(tmp_path)
+
+    r_gloss = client.get("/api/glossary")
+    assert r_gloss.status_code == 200
+    terms = {item["term"] for item in r_gloss.json()}
+    assert {"gmv", "fy", "bikri", "munafa"}.issubset(terms)
+
+    r_fb = client.post(
+        "/api/feedback",
+        json={
+            "question": "What are total sales?",
+            "chosen_option": "Net sales",
+            "sql_executed": "SELECT SUM(net_amount) FROM orders LIMIT 50",
+            "rating": 1,
+            "comment": "Preview helped!",
+        },
+    )
+    assert r_fb.status_code == 200
+    assert r_fb.json()["status"] == "saved"
+
+    r_stats = client.get("/api/feedback/stats")
+    assert r_stats.status_code == 200
+    assert r_stats.json() == {"total": 1, "positive": 1, "negative": 0}

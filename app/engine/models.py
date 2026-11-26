@@ -116,4 +116,7 @@ class PipelineResponse(BaseModel):
     ] = "none"
     candidate_count: int = 0
     distinct_result_count: int = 0
+    normalized_question: str | None = None
+    matched_glossary: list[str] = Field(default_factory=list)
+    fiscal_year_ambiguity: bool = False
     error: str | None = None

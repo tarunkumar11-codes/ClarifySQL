@@ -7,6 +7,13 @@ Run from the project root:
 from __future__ import annotations
 
 import re
+import sys
+from pathlib import Path
+
+# Ensure project root is on sys.path when invoked via `streamlit run app/ui/streamlit_app.py`.
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 import pandas as pd
 import streamlit as st
@@ -15,13 +22,16 @@ from app.baseline import run_baseline
 from app.config import Settings, get_settings
 from app.db.schema_reader import DatabaseSchema, read_schema
 from app.engine import ClarifyEngine, PipelineResponse
+from app.indian.formatting import format_inr, format_inr_compact, is_currency_column
 from app.llm import FakeLLMClient, LLMClient, create_llm_client
 from app.safety import SafeExecutor
 from app.safety.executor import ExecutionResult
+from app.storage import MetadataStore
 from app.viz import build_chart
 
 SAMPLE_QUESTIONS: tuple[str, ...] = (
     "What are total sales?",
+    "FY 2025 ki total bikri kitna hai?",
     "How many orders in Mumbai?",
     "Show monthly net sales",
     "How many customers are there?",
@@ -86,6 +96,37 @@ def create_demo_llm() -> FakeLLMClient:
                     "sql": "SELECT COUNT(*) AS total_customers FROM customers",
                 }
 
+            if "2025" in lower_prompt:
+                if "standard_business" in sys_prompt:
+                    return {
+                        "can_answer": True,
+                        "interpretation": "Indian FY 2024-25 (2024-04-01 to 2025-03-31) fulfilled net sales",
+                        "sql": (
+                            "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                            "WHERE status IN ('completed', 'delivered') "
+                            "AND order_date BETWEEN '2024-04-01' AND '2025-03-31'"
+                        ),
+                    }
+                if "broad_inclusive" in sys_prompt:
+                    return {
+                        "can_answer": True,
+                        "interpretation": "Calendar Year 2025 (2025-01-01 to 2025-12-31) fulfilled net sales",
+                        "sql": (
+                            "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                            "WHERE status IN ('completed', 'delivered') "
+                            "AND order_date BETWEEN '2025-01-01' AND '2025-12-31'"
+                        ),
+                    }
+                return {
+                    "can_answer": True,
+                    "interpretation": "Indian FY 2025-26 (2025-04-01 to 2026-03-31) fulfilled net sales",
+                    "sql": (
+                        "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                        "WHERE status IN ('completed', 'delivered') "
+                        "AND order_date BETWEEN '2025-04-01' AND '2026-03-31'"
+                    ),
+                }
+
             if "sales" in lower_prompt or "revenue" in lower_prompt:
                 if "standard_business" in sys_prompt:
                     return {
@@ -118,6 +159,13 @@ def create_demo_llm() -> FakeLLMClient:
             }
 
         if "You detect ambiguity" in sys_prompt:
+            if "2025" in lower_prompt or "fy" in lower_prompt:
+                return {
+                    "is_ambiguous": True,
+                    "ambiguity_type": "fiscal_year",
+                    "reason": "Year/FY queries in India can mean FY 2024-25, Calendar 2025, or FY 2025-26.",
+                    "clarifying_question": "Which fiscal/calendar year window did you mean?",
+                }
             if "mumbai" in lower_prompt:
                 return {
                     "is_ambiguous": True,
@@ -143,6 +191,36 @@ def create_demo_llm() -> FakeLLMClient:
             return {"rewritten_question": prompt.split("Chosen clarification:")[-1].strip()}
 
         if "You are a precise Text-to-SQL generator" in sys_prompt or "Text-to-SQL assistant" in sys_prompt:
+            if "2024-04-01" in lower_prompt or "2024-25" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": (
+                        "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                        "WHERE status IN ('completed', 'delivered') "
+                        "AND order_date BETWEEN '2024-04-01' AND '2025-03-31'"
+                    ),
+                    "reasoning": "Indian FY 2024-25 fulfilled net sales.",
+                }
+            if "calendar" in lower_prompt or "2025-01-01" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": (
+                        "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                        "WHERE status IN ('completed', 'delivered') "
+                        "AND order_date BETWEEN '2025-01-01' AND '2025-12-31'"
+                    ),
+                    "reasoning": "Calendar Year 2025 fulfilled net sales.",
+                }
+            if "2025-26" in lower_prompt or "2025-04-01" in lower_prompt:
+                return {
+                    "can_answer": True,
+                    "sql": (
+                        "SELECT ROUND(SUM(net_amount), 2) AS total_sales FROM orders "
+                        "WHERE status IN ('completed', 'delivered') "
+                        "AND order_date BETWEEN '2025-04-01' AND '2026-03-31'"
+                    ),
+                    "reasoning": "Indian FY 2025-26 fulfilled net sales.",
+                }
             if "gross" in lower_prompt:
                 return {
                     "can_answer": True,
@@ -220,15 +298,44 @@ def load_schema_and_executor(db_url: str, max_rows: int, timeout_s: int) -> tupl
     return schema, executor
 
 
-def _render_answer(resp: PipelineResponse, key_prefix: str) -> None:
+@st.cache_resource
+def load_metadata_store() -> MetadataStore:
+    """Load and cache the SQLite glossary and feedback store."""
+    return MetadataStore()
+
+
+def _format_inr_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Add a formatted display copy for INR monetary columns."""
+    out = df.copy()
+    for col in out.columns:
+        if is_currency_column(col) and pd.api.types.is_numeric_dtype(out[col]):
+            out[col] = out[col].map(
+                lambda v: (
+                    f"{format_inr_compact(v)} ({format_inr(v)})"
+                    if pd.notna(v) and abs(float(v)) >= 1_00_000
+                    else (format_inr(v) if pd.notna(v) else "")
+                )
+            )
+    return out
+
+
+def _render_answer(
+    resp: PipelineResponse,
+    key_prefix: str,
+    meta_store: MetadataStore | None = None,
+) -> None:
     st.markdown(resp.explanation or "Query completed.")
+    if resp.normalized_question:
+        st.caption(f"Hinglish normalized: *{resp.normalized_question}*")
+    if resp.matched_glossary:
+        st.caption(f"Glossary matched: `{', '.join(resp.matched_glossary)}`")
     if resp.effective_question != resp.original_question:
         st.caption(f"Rewritten question: *{resp.effective_question}*")
 
     if resp.execution is not None:
         df = pd.DataFrame(resp.execution.rows)
         if not df.empty:
-            st.dataframe(df, use_container_width=True)
+            st.dataframe(_format_inr_dataframe(df), use_container_width=True)
             fig = build_chart(resp.execution)
             if fig is not None:
                 st.plotly_chart(fig, use_container_width=True, key=f"chart_{key_prefix}")
@@ -238,6 +345,33 @@ def _render_answer(resp: PipelineResponse, key_prefix: str) -> None:
     if resp.sql:
         with st.expander("Executed SQL (read-only & sqlglot-validated)"):
             st.code(resp.sql, language="sql")
+
+    if meta_store is not None:
+        fb_key = f"fb_saved_{key_prefix}"
+        if st.session_state.get(fb_key):
+            st.caption("Thanks! Feedback saved to SQLite.")
+        else:
+            c1, c2, _ = st.columns([1, 1, 6])
+            with c1:
+                if st.button("👍 Helpful", key=f"fb_up_{key_prefix}"):
+                    meta_store.save_feedback(
+                        question=resp.original_question,
+                        rewritten_question=resp.effective_question,
+                        sql_executed=resp.sql,
+                        rating=1,
+                    )
+                    st.session_state[fb_key] = True
+                    st.rerun()
+            with c2:
+                if st.button("👎 Not helpful", key=f"fb_down_{key_prefix}"):
+                    meta_store.save_feedback(
+                        question=resp.original_question,
+                        rewritten_question=resp.effective_question,
+                        sql_executed=resp.sql,
+                        rating=-1,
+                    )
+                    st.session_state[fb_key] = True
+                    st.rerun()
 
 
 def _render_clarification(
@@ -342,6 +476,7 @@ def main() -> None:
     schema, executor = load_schema_and_executor(
         settings.db_url, settings.max_rows, settings.query_timeout_s
     )
+    meta_store = load_metadata_store()
 
     with st.sidebar:
         st.header("Settings")
@@ -376,6 +511,7 @@ def main() -> None:
         llm=llm,
         executor=executor,
         max_rows=settings.max_rows,
+        metadata_store=meta_store,
     )
 
     if "messages" not in st.session_state:
@@ -388,7 +524,7 @@ def main() -> None:
                 continue
             resp: PipelineResponse = msg["response"]
             if resp.status == "answered":
-                _render_answer(resp, key_prefix=str(idx))
+                _render_answer(resp, key_prefix=str(idx), meta_store=meta_store)
             elif resp.status == "needs_clarification":
                 _render_clarification(resp, engine, msg_idx=idx)
             elif resp.status == "unanswerable":

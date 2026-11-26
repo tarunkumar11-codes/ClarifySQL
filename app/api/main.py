@@ -15,6 +15,7 @@ from app.db.schema_reader import DatabaseSchema, read_schema
 from app.engine import ClarifyEngine, ClarificationPrompt, PipelineResponse
 from app.llm import LLMClient, create_llm_client
 from app.safety import SafeExecutor
+from app.storage import GlossaryEntry, MetadataStore
 
 
 class AskRequest(BaseModel):
@@ -29,6 +30,24 @@ class ClarifyRequest(BaseModel):
 
     session_id: str = Field(..., min_length=1, max_length=100)
     option_id: str = Field(..., min_length=1, max_length=50)
+
+
+class FeedbackRequest(BaseModel):
+    """Request body for ``POST /api/feedback``."""
+
+    question: str = Field(..., min_length=1, max_length=500)
+    rewritten_question: str = Field(default="", max_length=500)
+    chosen_option: str = Field(default="", max_length=200)
+    sql_executed: str = Field(default="", max_length=2000)
+    rating: Literal[-1, 1]
+    comment: str = Field(default="", max_length=500)
+
+
+class FeedbackResponse(BaseModel):
+    """Response returned by ``POST /api/feedback``."""
+
+    feedback_id: int
+    status: str = "saved"
 
 
 class AskResponse(PipelineResponse):
@@ -100,11 +119,12 @@ def create_app(
     schema: DatabaseSchema | None = None,
     llm: LLMClient | None = None,
     executor: SafeExecutor | None = None,
+    metadata_store: MetadataStore | None = None,
 ) -> FastAPI:
     """Create and wire the FastAPI application.
 
     Optional arguments allow tests to inject a temporary SQLite schema,
-    ``FakeLLMClient``, and isolated ``SafeExecutor``.
+    ``FakeLLMClient``, isolated ``SafeExecutor``, and isolated ``MetadataStore``.
     """
     cfg = settings or get_settings()
     db_schema = schema or read_schema(cfg.db_url, sample_limit=3)
@@ -112,11 +132,13 @@ def create_app(
         cfg, allowed_tables=db_schema.table_names
     )
     llm_client = llm or create_llm_client(cfg)
+    meta_store = metadata_store or MetadataStore()
     engine = ClarifyEngine(
         schema=db_schema,
         llm=llm_client,
         executor=safe_exec,
         max_rows=cfg.max_rows,
+        metadata_store=meta_store,
     )
     pending_store = _PendingClarificationStore()
 
@@ -189,6 +211,26 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return AskResponse(**res.model_dump(), session_id=None, mode="clarify")
+
+    @application.get("/api/glossary", response_model=list[GlossaryEntry])
+    def list_glossary() -> list[GlossaryEntry]:
+        return meta_store.list_terms()
+
+    @application.post("/api/feedback", response_model=FeedbackResponse)
+    def submit_feedback(payload: FeedbackRequest) -> FeedbackResponse:
+        fb_id = meta_store.save_feedback(
+            question=payload.question,
+            rewritten_question=payload.rewritten_question,
+            chosen_option=payload.chosen_option,
+            sql_executed=payload.sql_executed,
+            rating=payload.rating,
+            comment=payload.comment,
+        )
+        return FeedbackResponse(feedback_id=fb_id)
+
+    @application.get("/api/feedback/stats", response_model=dict[str, int])
+    def get_feedback_stats() -> dict[str, int]:
+        return meta_store.feedback_stats()
 
     return application
 

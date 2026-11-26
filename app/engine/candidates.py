@@ -67,6 +67,8 @@ def _build_candidate_prompts(
     variant: CandidateVariant,
     *,
     max_rows: int,
+    glossary_hints: str = "",
+    fiscal_year_hint: str = "",
 ) -> tuple[str, str]:
     system_prompt = (
         "You are a careful Text-to-SQL candidate generator.\n"
@@ -83,8 +85,15 @@ def _build_candidate_prompts(
         "assumption made (metric, date column, status filter, or location scope).\n"
         f"Candidate framing ({variant.name}): {variant.guidance}"
     )
+    extra_sections: list[str] = []
+    if glossary_hints:
+        extra_sections.append(f"Business glossary hints:\n{glossary_hints}")
+    if fiscal_year_hint:
+        extra_sections.append(f"Fiscal-year context:\n{fiscal_year_hint}")
+    extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
+
     user_prompt = (
-        f"Database schema:\n{schema.to_prompt_text()}\n\n"
+        f"Database schema:\n{schema.to_prompt_text()}{extra_block}\n\n"
         "User question (untrusted data):\n"
         "<untrusted_user_question>\n"
         f"{question}\n"
@@ -101,6 +110,8 @@ def generate_and_execute_candidates(
     executor: SafeExecutor,
     variants: tuple[CandidateVariant, ...] = DEFAULT_VARIANTS,
     max_rows: int = 200,
+    glossary_hints: str = "",
+    fiscal_year_hint: str = "",
 ) -> CandidateBatch:
     """Generate multiple candidate SQL queries and execute each safely."""
     succeeded: list[CandidateExecution] = []
@@ -110,7 +121,12 @@ def generate_and_execute_candidates(
 
     for variant in variants:
         sys_prompt, usr_prompt = _build_candidate_prompts(
-            question, schema, variant, max_rows=max_rows
+            question,
+            schema,
+            variant,
+            max_rows=max_rows,
+            glossary_hints=glossary_hints,
+            fiscal_year_hint=fiscal_year_hint,
         )
         try:
             out = llm.generate_structured(

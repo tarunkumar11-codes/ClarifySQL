@@ -270,3 +270,80 @@ and known limitations as each milestone is built.
   FastAPI routes, while the Streamlit UI should be manually smoke-tested.
 - FastAPI binds no authentication middleware in this prototype (intended for
   local/localhost viva use).
+
+
+---
+
+## Milestone 5: Indian Context Layer (Feature C), Glossary & Feedback Storage
+
+### What Was Built
+- `app/indian/formatting.py`: Indian 2-2-3 digit grouping (`format_indian_number`),
+  INR formatting (`format_inr`), and lakh/crore compact notation (`format_inr_compact`)
+  plus currency-column detection (`is_currency_column`).
+- `app/indian/hinglish.py`: Hinglish-to-English pre-pipeline normalizer
+  (`normalize_hinglish`, `detect_hinglish`) expanding Indian units (`2 lakh` ->
+  `200000`, `1.5 crore` -> `15000000`) and common Romanized Hindi business
+  phrases (`pichle saal`, `bikri`, `munafa`, `kitne`, `grahak`, `shehar`) while
+  guarding pure English questions against false replacements.
+- `app/indian/fiscal_year.py`: First-class Indian Fiscal Year (April–March)
+  ambiguity detector (`detect_fiscal_year_ambiguity`, `indian_fy_range`,
+  `calendar_year_range`, `current_indian_fy`) handling `"FY25"`, `"2025"`,
+  `"last year"`/`"this year"`, and `"Q1"`–`"Q4"`.
+- `app/storage/sqlite_store.py`: `MetadataStore` managing `glossary` (seeded
+  with Indian e-commerce terms like `gmv`, `net revenue`, `aov`, `fy`, `rto`,
+  `munafa`, `bikri`) and `feedback` (`+1`/`-1` ratings) in an isolated SQLite
+  file (`data/clarifysql_meta.db`).
+- Pipeline, API & UI wiring: `ClarifyEngine` runs Hinglish normalization,
+  glossary lookup, and FY ambiguity detection; `build_preview` and
+  `explain_result` format monetary columns in INR/lakh/crore; FastAPI adds
+  `GET /api/glossary`, `POST /api/feedback`, and `GET /api/feedback/stats`;
+  Streamlit adds normalized/glossary captions, INR-formatted tables, and 👍/👎
+  feedback buttons.
+- `tests/test_indian_and_storage.py` & updated `tests/test_api.py`: Full offline
+  unit and integration coverage.
+
+### Why Each Design Choice Was Made
+1. **Isolating `clarifysql_meta.db` from `shop.db`**: Keeping writable `glossary`
+   and `feedback` tables in a separate SQLite file lets `SafeExecutor` keep
+   `data/shop.db` strictly read-only (`mode=ro`) and prevents user feedback
+   rows from appearing in `read_schema()` prompts.
+2. **Hinglish marker guard (`detect_hinglish`)**: Applying token swaps like
+   `"me"` -> `"in"` unconditionally would break English sentences such as
+   `"Show top products to me"`. Gating token replacement on strong Hinglish
+   markers protects English queries while cleanly normalizing Hinglish.
+3. **Promoting `fiscal_year` as a first-class ambiguity type**: When
+   `detect_fiscal_year_ambiguity` detects an underspecified year/quarter and
+   candidate executions disagree, `judge_ambiguity` promotes generic
+   `time_window`/`other` labels to `fiscal_year` so the UI and evaluation
+   clearly distinguish April–March vs. January–December ambiguities.
+4. **Deterministic INR lakh/crore formatting in code**: Instead of trusting the
+   LLM to do base-100,000 arithmetic (`lakh`) or `2,2,3` comma grouping,
+   `formatting.py` computes exact `₹` / `L` / `Cr` strings from the executed
+   numbers for previews, UI tables, and explanation hints.
+
+### Likely Examiner Questions & Answers
+1. **Q: Why does `"Show sales in 2025"` produce 3 options in your Indian Fiscal
+   Year detector?**
+   **A:** In India, `"2025"` can refer to Calendar Year 2025 (Jan–Dec 2025),
+   FY 2024–25 (ending March 2025, often called FY25), or FY 2025–26 (starting
+   April 2025). Our `shop.db` has orders spanning all three windows, so each
+   produces a distinct revenue figure in Feature B previews.
+2. **Q: Why store `glossary` and `feedback` in `clarifysql_meta.db` instead of
+   adding tables inside `shop.db`?**
+   **A:** `SafeExecutor` enforces `mode=ro` on `shop.db`, so writing feedback
+   there would violate read-only isolation and mix user-submitted text with the
+   analytics database schema.
+3. **Q: What happens if a user writes a normal English sentence containing the
+   word `"me"` or `"is"`?**
+   **A:** `detect_hinglish()` checks for strong Romanized Hindi markers (such
+   as `kitne`, `bikri`, `pichle`, `saal`, `mein`, `hai`) before running
+   word-level replacements, leaving ordinary English questions untouched.
+
+### Known Limitations (M5)
+- Rule-based Hinglish normalization covers common e-commerce vocabulary; unusual
+  slang or code-mixed phrasing relies on optional `use_llm_hinglish=True`
+  (disabled by default to avoid an extra LLM call per query).
+- `GlossaryStore.lookup_terms()` uses whole-word/phrase matching rather than
+  fuzzy/synonym matching, so morphological variants must be added as entries.
+- No separate admin CRUD page was built for editing glossary terms in the UI
+  (terms can be updated programmatically via `MetadataStore.upsert_term`).
