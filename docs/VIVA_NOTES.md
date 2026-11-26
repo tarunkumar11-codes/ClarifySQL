@@ -347,3 +347,99 @@ and known limitations as each milestone is built.
   fuzzy/synonym matching, so morphological variants must be added as entries.
 - No separate admin CRUD page was built for editing glossary terms in the UI
   (terms can be updated programmatically via `MetadataStore.upsert_term`).
+
+
+---
+
+## Milestone 6: ClarifyBench-IN Evaluation, Containerization & Final Viva Guide
+
+### What Was Built
+- `eval/clarifybench_in.json`: 40-question draft benchmark (`ClarifyBench-IN`,
+  all items marked `review_status: "unreviewed"`): 14 `clear`, 18 `ambiguous`
+  (metric, entity scope, date column, status filter, fiscal year, and Hinglish),
+  and 8 `unanswerable` (including prompt-injection case `CB-39`), with `gold_sql`
+  and contrasting `alt_sql`.
+- `eval/run_eval.py`: Evaluation harness comparing `run_baseline` vs.
+  `ClarifyEngine` on execution accuracy, accuracy by category, FY & Hinglish
+  slices, ambiguity precision/recall/F1, average LLM calls, and latency,
+  supporting both `--mode offline` (`FakeLLMClient`) and `--mode live`.
+- `Dockerfile` & `.dockerignore`: Minimal non-root Python 3.12-slim container
+  that installs `requirements.txt`, seeds `data/shop.db`, excludes `.env` and
+  `*.db` from build context, and serves the Streamlit UI on port `8501`.
+- `README.md`: End-to-end documentation with Mermaid architecture diagram,
+  quickstart, evaluation instructions, and Docker commands.
+- `tests/test_eval.py`: Automated check proving all 40 benchmark entries conform
+  to schema, all `gold_sql`/`alt_sql` pass `sqlglot` validation, and all 18
+  ambiguous pairs yield genuinely distinct results on `shop.db`.
+
+### Why Each Design Choice Was Made
+1. **Execution-verified benchmark pairs (`gold_sql` vs `alt_sql`)**: Checking in
+   `test_eval.py` that every ambiguous item's `gold_sql` and `alt_sql` return
+   different result signatures on `shop.db` guarantees the benchmark tests true
+   semantic ambiguity rather than cosmetic phrasing.
+2. **`--mode offline` vs `--mode live` separation**: Offline mode lets us
+   regression-test the entire 40-item evaluation pipeline in CI in ~1 second
+   with zero API cost, while `--mode live` plugs in `ProviderLLMClient()` for
+   real empirical evaluation in the project report.
+3. **Minimal non-root `Dockerfile` + `.dockerignore`**: Excluding `.env` and
+   local `.db` files via `.dockerignore` ensures API keys are never baked into
+   image layers; secrets are passed only at runtime via `--env-file .env`.
+
+### Likely Examiner Questions & Answers
+1. **Q: Why compare `ClarifyEngine` against a single-shot baseline on the exact
+   same schema and `SafeExecutor`?**
+   **A:** Holding the database, schema prompt, `sqlglot` validator, and LLM
+   wrapper constant isolates the effect of Features A, B, and C (candidate
+   execution comparison, preview clarification, and Indian FY/Hinglish layer).
+2. **Q: How do you grade a predicted SQL query in `eval/run_eval.py` without
+   penalizing valid syntactic differences?**
+   **A:** Instead of brittle string matching on SQL text, `run_evaluation()`
+   compares `compute_result_signature()` (normalized execution result sets),
+   matching Text-to-SQL execution accuracy standards.
+3. **Q: Why mark all ClarifyBench-IN items `"unreviewed"`?**
+   **A:** Draft benchmark questions and gold SQLs generated during development
+   should be human-verified before citing final accuracy numbers in a thesis.
+
+---
+
+## 3-Minute Viva Live Demo Script
+
+1. **Setup (15s)**: Show `data/shop.db` seeded (`python -m app.db.seed`) and
+   launch Streamlit (`streamlit run app/ui/streamlit_app.py`). Mention `.env`
+   uses `SecretStr` and `SafeExecutor` uses SQLite `mode=ro` + `sqlglot`.
+2. **Clear Question (30s)**: Click **`Show monthly net sales`**.
+   - Show that all 3 candidates agree -> skips clarification, shows table,
+     INR-formatted amounts, Plotly line chart, and executed SQL expander.
+3. **Ambiguous Question — Features A + B (60s)**: Click **`What are total sales?`**
+   or **`How many orders in Mumbai?`**.
+   - Point out `ambiguity_detected_by` (`both` / `result_disagreement`), and the
+     **live preview cards** showing different row outcomes (`₹... L` vs `₹... L`,
+     or `5` vs `7` orders). Click **Select** on one option -> show rewritten
+     question, final SQL, and explanation, then click **👍 Helpful** to persist
+     feedback in SQLite.
+4. **Indian Context Layer — Feature C (45s)**: Click **`FY 2025 ki total bikri kitna hai?`**.
+   - Highlight Hinglish normalization (`bikri` -> `sales`), glossary match
+     (`bikri`, `fy`), and `fiscal_year` ambiguity options (`FY 2024-25` vs
+     `Calendar 2025` vs `FY 2025-26`).
+5. **SQL Safety Demo (30s)**: Show `tests/test_safety.py` or run one
+   PowerShell command sending `"DROP TABLE customers"` and `"SELECT 1; DROP TABLE customers"`
+   through `SafeExecutor.execute()` to prove `sqlglot` + `mode=ro` blocks it.
+
+---
+
+## Consolidated System Limitations & Future Work
+
+- **LLM latency & quota**: Ambiguous questions make ~4–5 structured LLM calls
+  (3 candidates + ambiguity judge + rewrite + final SQL + explanation) vs. 1
+  for baseline; free-tier APIs may hit 429/503 spikes (mitigated by `tenacity`
+  retries and Offline Demo Mode).
+- **Single-round clarification**: Currently supports 1 clarification turn per
+  question rather than multi-turn nested follow-ups.
+- **In-memory API sessions**: FastAPI's `_PendingClarificationStore` is
+  single-process memory; production scaling would move it to SQLite/Redis.
+- **Synthetic single-DB scope**: Tested on the 5-table `shop.db` SQLite schema;
+  large enterprise schemas (50+ tables) would need schema-linking / table
+  retrieval before prompting.
+- **Draft benchmark status**: `ClarifyBench-IN` labels and gold SQLs are marked
+  `"unreviewed"`, and live `--mode live` evaluation remains to be run once a
+  stable API quota/provider is chosen.

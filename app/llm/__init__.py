@@ -2,6 +2,7 @@
 
 from app.llm.client import (
     BaseStructuredLLM,
+    CountingLLMClient,
     LLMAuthError,
     LLMClient,
     LLMError,
@@ -13,6 +14,7 @@ from app.llm.fake import FakeLLMClient, FakeResponse
 
 __all__ = [
     "BaseStructuredLLM",
+    "CountingLLMClient",
     "FakeLLMClient",
     "FakeResponse",
     "LLMAuthError",

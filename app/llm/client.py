@@ -372,3 +372,84 @@ class ProviderLLMClient(BaseStructuredLLM):
 def create_llm_client(settings: Settings | None = None) -> ProviderLLMClient:
     """Create a configured ``ProviderLLMClient`` using application settings."""
     return ProviderLLMClient(settings=settings)
+
+
+class CountingLLMClient(BaseStructuredLLM):
+    """Wrapper around any ``LLMClient`` that counts every generate attempt.
+
+    When wrapping a ``BaseStructuredLLM`` (``ProviderLLMClient`` or
+    ``FakeLLMClient``), each ``tenacity`` retry invokes ``_complete_raw`` and
+    is counted as a separate attempt.
+    """
+
+    def __init__(self, inner: LLMClient) -> None:
+        max_attempts = (
+            inner.max_attempts if isinstance(inner, BaseStructuredLLM) else 1
+        )
+        retry_wait_s = (
+            inner.retry_wait_s if isinstance(inner, BaseStructuredLLM) else 0.0
+        )
+        super().__init__(max_attempts=max_attempts, retry_wait_s=retry_wait_s)
+        self._inner = inner
+        self.call_count: int = 0
+
+    def reset_count(self) -> None:
+        """Reset ``call_count`` to zero."""
+        self.call_count = 0
+
+    def _complete_raw(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str,
+        temperature: float,
+        json_mode: bool,
+    ) -> str:
+        self.call_count += 1
+        if isinstance(self._inner, BaseStructuredLLM):
+            return self._inner._complete_raw(
+                prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                json_mode=json_mode,
+            )
+        raise LLMError("CountingLLMClient._complete_raw requires BaseStructuredLLM.")
+
+    def generate_text(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str = "",
+        temperature: float = 0.0,
+    ) -> str:
+        if isinstance(self._inner, BaseStructuredLLM):
+            return super().generate_text(
+                prompt, system_prompt=system_prompt, temperature=temperature
+            )
+        self.call_count += 1
+        return self._inner.generate_text(
+            prompt, system_prompt=system_prompt, temperature=temperature
+        )
+
+    def generate_structured(
+        self,
+        prompt: str,
+        response_model: type[T],
+        *,
+        system_prompt: str = "",
+        temperature: float = 0.0,
+    ) -> T:
+        if isinstance(self._inner, BaseStructuredLLM):
+            return super().generate_structured(
+                prompt,
+                response_model,
+                system_prompt=system_prompt,
+                temperature=temperature,
+            )
+        self.call_count += 1
+        return self._inner.generate_structured(
+            prompt,
+            response_model,
+            system_prompt=system_prompt,
+            temperature=temperature,
+        )

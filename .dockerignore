@@ -1,0 +1,10 @@
+.venv/
+.env
+*.db
+*.sqlite
+__pycache__/
+.pytest_cache/
+.git/
+.idea/
+.vscode/
+chroma_db/
