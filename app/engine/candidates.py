@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from app.db.schema_reader import DatabaseSchema
 from app.engine.comparator import compute_result_signature
 from app.engine.models import CandidateExecution, CandidateSQLOutput
-from app.llm.client import LLMClient, LLMError
+from app.llm.client import CountingLLMClient, LLMClient, LLMError
+from app.llm.fake import FakeLLMClient
 from app.safety.executor import SafeExecutor, SQLExecutionError
 from app.safety.validator import SQLValidationError
 
@@ -102,6 +104,67 @@ def _build_candidate_prompts(
     return system_prompt, user_prompt
 
 
+def _is_fake_llm(llm: LLMClient) -> bool:
+    if isinstance(llm, FakeLLMClient):
+        return True
+    if isinstance(llm, CountingLLMClient) and isinstance(llm._inner, FakeLLMClient):
+        return True
+    return False
+
+
+def _run_one_variant(
+    question: str,
+    *,
+    schema: DatabaseSchema,
+    llm: LLMClient,
+    executor: SafeExecutor,
+    variant: CandidateVariant,
+    max_rows: int,
+    glossary_hints: str,
+    fiscal_year_hint: str,
+) -> tuple[str, CandidateExecution | str]:
+    """Generate, validate, and execute one candidate variant."""
+    sys_prompt, usr_prompt = _build_candidate_prompts(
+        question,
+        schema,
+        variant,
+        max_rows=max_rows,
+        glossary_hints=glossary_hints,
+        fiscal_year_hint=fiscal_year_hint,
+    )
+    try:
+        out = llm.generate_structured(
+            usr_prompt,
+            CandidateSQLOutput,
+            system_prompt=sys_prompt,
+            temperature=variant.temperature,
+        )
+    except LLMError as exc:
+        return "exec_err", f"{variant.name}: {exc}"
+
+    if not out.can_answer or not out.sql.strip():
+        return "unanswerable", ""
+
+    try:
+        exec_res = executor.execute(out.sql)
+    except SQLValidationError as exc:
+        return "rejected", f"{variant.name}: {exc}"
+    except SQLExecutionError as exc:
+        return "exec_err", f"{variant.name}: {exc}"
+
+    sig = compute_result_signature(
+        exec_res, sql=exec_res.sql, dialect=schema.dialect
+    )
+    return "ok", CandidateExecution(
+        variant_name=variant.name,
+        interpretation=out.interpretation.strip() or variant.name,
+        raw_sql=out.sql,
+        validated_sql=exec_res.sql,
+        execution=exec_res,
+        result_signature=sig,
+    )
+
+
 def generate_and_execute_candidates(
     question: str,
     *,
@@ -119,52 +182,47 @@ def generate_and_execute_candidates(
     rejected_errors: list[str] = []
     execution_errors: list[str] = []
 
-    for variant in variants:
-        sys_prompt, usr_prompt = _build_candidate_prompts(
-            question,
-            schema,
-            variant,
-            max_rows=max_rows,
-            glossary_hints=glossary_hints,
-            fiscal_year_hint=fiscal_year_hint,
-        )
-        try:
-            out = llm.generate_structured(
-                usr_prompt,
-                CandidateSQLOutput,
-                system_prompt=sys_prompt,
-                temperature=variant.temperature,
+    if len(variants) > 1 and not _is_fake_llm(llm):
+        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+            outcomes = list(
+                pool.map(
+                    lambda v: _run_one_variant(
+                        question,
+                        schema=schema,
+                        llm=llm,
+                        executor=executor,
+                        variant=v,
+                        max_rows=max_rows,
+                        glossary_hints=glossary_hints,
+                        fiscal_year_hint=fiscal_year_hint,
+                    ),
+                    variants,
+                )
             )
-        except LLMError as exc:
-            execution_errors.append(f"{variant.name}: {exc}")
-            continue
+    else:
+        outcomes = [
+            _run_one_variant(
+                question,
+                schema=schema,
+                llm=llm,
+                executor=executor,
+                variant=v,
+                max_rows=max_rows,
+                glossary_hints=glossary_hints,
+                fiscal_year_hint=fiscal_year_hint,
+            )
+            for v in variants
+        ]
 
-        if not out.can_answer or not out.sql.strip():
+    for status, payload in outcomes:
+        if status == "ok" and isinstance(payload, CandidateExecution):
+            succeeded.append(payload)
+        elif status == "unanswerable":
             unanswerable_count += 1
-            continue
-
-        try:
-            exec_res = executor.execute(out.sql)
-        except SQLValidationError as exc:
-            rejected_errors.append(f"{variant.name}: {exc}")
-            continue
-        except SQLExecutionError as exc:
-            execution_errors.append(f"{variant.name}: {exc}")
-            continue
-
-        sig = compute_result_signature(
-            exec_res, sql=exec_res.sql, dialect=schema.dialect
-        )
-        succeeded.append(
-            CandidateExecution(
-                variant_name=variant.name,
-                interpretation=out.interpretation.strip() or variant.name,
-                raw_sql=out.sql,
-                validated_sql=exec_res.sql,
-                execution=exec_res,
-                result_signature=sig,
-            )
-        )
+        elif status == "rejected" and isinstance(payload, str):
+            rejected_errors.append(payload)
+        elif status == "exec_err" and isinstance(payload, str):
+            execution_errors.append(payload)
 
     return CandidateBatch(
         succeeded=succeeded,

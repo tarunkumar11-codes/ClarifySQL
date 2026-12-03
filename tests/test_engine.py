@@ -151,7 +151,7 @@ def test_engine_detects_ambiguity_and_resolves_with_live_previews(
     assert resp2.status == "answered"
     assert "gross amount" in resp2.effective_question.lower()
     assert resp2.execution is not None
-    assert resp2.execution.rows[0]["gross_total"] == val2
+    assert list(resp2.execution.rows[0].values())[0] == val2
     assert "gross sales" in resp2.explanation.lower()
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from abc import ABC, abstractmethod
 from typing import Any, Protocol, TypeVar
 
@@ -391,11 +392,13 @@ class CountingLLMClient(BaseStructuredLLM):
         )
         super().__init__(max_attempts=max_attempts, retry_wait_s=retry_wait_s)
         self._inner = inner
+        self._lock = threading.Lock()
         self.call_count: int = 0
 
     def reset_count(self) -> None:
         """Reset ``call_count`` to zero."""
-        self.call_count = 0
+        with self._lock:
+            self.call_count = 0
 
     def _complete_raw(
         self,
@@ -405,7 +408,8 @@ class CountingLLMClient(BaseStructuredLLM):
         temperature: float,
         json_mode: bool,
     ) -> str:
-        self.call_count += 1
+        with self._lock:
+            self.call_count += 1
         if isinstance(self._inner, BaseStructuredLLM):
             return self._inner._complete_raw(
                 prompt,

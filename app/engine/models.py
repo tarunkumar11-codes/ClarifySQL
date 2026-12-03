@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app.safety.executor import ExecutionResult
+from app.viz.charts import VisualizationDecision
 
 
 class CandidateSQLOutput(BaseModel):
@@ -119,4 +120,5 @@ class PipelineResponse(BaseModel):
     normalized_question: str | None = None
     matched_glossary: list[str] = Field(default_factory=list)
     fiscal_year_ambiguity: bool = False
+    visualization: VisualizationDecision | None = None
     error: str | None = None

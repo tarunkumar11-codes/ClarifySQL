@@ -107,13 +107,12 @@ def test_counting_llm_counts_candidates_and_retries(tmp_path: Path) -> None:
     executor = SafeExecutor(db_url, allowed_tables=schema.table_names, max_rows=50)
 
     # Clear question with 2 candidate variants + 1 transient retry on candidate 1:
-    # 1st attempt fails (1) + retry succeeds (2) + candidate 2 (3) + judge (4) + explain (5).
+    # 1st attempt fails (1) + retry succeeds (2) + candidate 2 (3) + explain (4).
     fake = FakeLLMClient(
         responses=[
             TransientLLMError("simulated 503"),
             {"can_answer": True, "interpretation": "c1", "sql": "SELECT COUNT(*) AS n FROM customers"},
             {"can_answer": True, "interpretation": "c2", "sql": "SELECT COUNT(*) AS cnt FROM customers"},
-            {"is_ambiguous": False, "ambiguity_type": "none", "reason": "", "clarifying_question": ""},
             {"summary": "24 customers."},
         ],
         max_attempts=3,
@@ -128,11 +127,11 @@ def test_counting_llm_counts_candidates_and_retries(tmp_path: Path) -> None:
     )
     resp = engine.ask("How many customers?")
     assert resp.status == "answered"
-    assert counted.call_count == 5
+    assert counted.call_count == 4
 
     # Run evaluation on 1 clear item and 1 ambiguous item (with 3 candidates) via CountingLLMClient:
     # Baseline: 1 + 1 = 2 calls -> avg 1.0
-    # Clarify: clear (3 candidates + 1 judge + 1 explain = 5) + ambiguous (3 + 1 + 1 + 1 + 1 = 7) = 12 -> avg 6.0
+    # Clarify: clear (3 candidates + 1 explain = 4) + ambiguous (3 candidates + 1 judge + 1 explain = 5) = 9 -> avg 4.5
     suite = load_benchmark(DEFAULT_BENCHMARK_PATH)
     clear_item = next(it for it in suite.items if it.id == "CB-01")
     ambig_item = next(it for it in suite.items if it.id == "CB-15")
@@ -146,7 +145,7 @@ def test_counting_llm_counts_candidates_and_retries(tmp_path: Path) -> None:
         max_rows=50,
     )
     assert report["baseline"]["avg_llm_calls"] == 1.0
-    assert report["clarifysql"]["avg_llm_calls"] == 6.0
+    assert report["clarifysql"]["avg_llm_calls"] == 4.5
 
 
 def test_sample_across_categories_includes_all_slices() -> None:

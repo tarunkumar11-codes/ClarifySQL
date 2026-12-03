@@ -18,6 +18,8 @@ from app.llm.client import LLMClient, LLMError
 from app.safety.executor import SafeExecutor, SQLExecutionError
 from app.safety.validator import SQLValidationError
 from app.storage.sqlite_store import MetadataStore
+from app.viz.charts import decide_visualization
+from app.viz.diagrams import select_diagram_for_question
 
 
 class ClarifyEngine:
@@ -82,6 +84,21 @@ class ClarifyEngine:
         )
         fy_hint = fy_ambig.to_prompt_hint() if fy_ambig is not None else ""
 
+        # Fast-path pure diagram/architecture/ER requests with 0 LLM calls.
+        diag = select_diagram_for_question(effective_q, schema=self.schema)
+        if diag is not None:
+            viz = decide_visualization(effective_q, None, schema=self.schema)
+            return PipelineResponse(
+                status="answered",
+                original_question=question,
+                effective_question=effective_q,
+                explanation=f"Here is the {diag.title} generated from the verified system structure.",
+                normalized_question=normalized_q,
+                matched_glossary=matched_glossary,
+                fiscal_year_ambiguity=fy_ambig is not None,
+                visualization=viz,
+            )
+
         batch = generate_and_execute_candidates(
             effective_q,
             schema=self.schema,
@@ -114,6 +131,19 @@ class ClarifyEngine:
                     fiscal_year_ambiguity=fy_ambig is not None,
                     error="; ".join(batch.execution_errors),
                 )
+            diag = select_diagram_for_question(effective_q, schema=self.schema)
+            if diag is not None:
+                viz = decide_visualization(effective_q, None, schema=self.schema)
+                return PipelineResponse(
+                    status="answered",
+                    original_question=question,
+                    effective_question=effective_q,
+                    explanation=f"Here is the {diag.title} generated from the verified system structure.",
+                    normalized_question=normalized_q,
+                    matched_glossary=matched_glossary,
+                    fiscal_year_ambiguity=fy_ambig is not None,
+                    visualization=viz,
+                )
             return PipelineResponse(
                 status="unanswerable",
                 original_question=question,
@@ -125,15 +155,15 @@ class ClarifyEngine:
             )
 
         distinct_groups = group_distinct_results(batch.succeeded)
-        judgment = judge_ambiguity(
-            effective_q,
-            schema=self.schema,
-            distinct_groups=distinct_groups,
-            llm=self.llm,
-            fiscal_year_ambiguity=fy_ambig,
-        )
 
         if len(distinct_groups) >= 2:
+            judgment = judge_ambiguity(
+                effective_q,
+                schema=self.schema,
+                distinct_groups=distinct_groups,
+                llm=self.llm,
+                fiscal_year_ambiguity=fy_ambig,
+            )
             clarification = build_clarification_prompt(
                 distinct_groups,
                 judgment,
@@ -155,7 +185,7 @@ class ClarifyEngine:
 
         rep = distinct_groups[0][0]
         explanation = explain_result(effective_q, rep.execution, llm=self.llm)
-        detected_by = "llm_judgment" if judgment.is_ambiguous else "none"
+        viz = decide_visualization(effective_q, rep.execution, schema=self.schema)
         return PipelineResponse(
             status="answered",
             original_question=question,
@@ -163,12 +193,13 @@ class ClarifyEngine:
             sql=rep.validated_sql,
             execution=rep.execution,
             explanation=explanation,
-            ambiguity_detected_by=detected_by,
+            ambiguity_detected_by="none",
             candidate_count=len(batch.succeeded),
             distinct_result_count=1,
             normalized_question=normalized_q,
             matched_glossary=matched_glossary,
             fiscal_year_ambiguity=fy_ambig is not None,
+            visualization=viz,
         )
 
     def resolve_clarification(
@@ -185,26 +216,11 @@ class ClarifyEngine:
                 base_q = norm.normalized_text
                 normalized_q = base_q
 
-        matched_glossary, glossary_hints = self._lookup_glossary(
+        matched_glossary, _ = self._lookup_glossary(
             f"{original_question} {base_q}"
         )
-        rewritten = rewrite_question(base_q, chosen_option, llm=self.llm)
-
-        candidate_sql = ""
-        try:
-            final_out = generate_final_sql(
-                rewritten,
-                schema=self.schema,
-                llm=self.llm,
-                max_rows=self.max_rows,
-                glossary_hints=glossary_hints,
-            )
-            if final_out.can_answer and final_out.sql.strip():
-                candidate_sql = final_out.sql
-            else:
-                candidate_sql = chosen_option.sql
-        except LLMError:
-            candidate_sql = chosen_option.sql
+        rewritten = f"{base_q} ({chosen_option.description})"
+        candidate_sql = chosen_option.sql
 
         try:
             exec_res = self.executor.execute(candidate_sql)
@@ -230,6 +246,7 @@ class ClarifyEngine:
             )
 
         explanation = explain_result(rewritten, exec_res, llm=self.llm)
+        viz = decide_visualization(rewritten, exec_res, schema=self.schema)
         return PipelineResponse(
             status="answered",
             original_question=original_question,
@@ -242,6 +259,7 @@ class ClarifyEngine:
             distinct_result_count=1,
             normalized_question=normalized_q,
             matched_glossary=matched_glossary,
+            visualization=viz,
         )
 
     def resolve_by_option_id(

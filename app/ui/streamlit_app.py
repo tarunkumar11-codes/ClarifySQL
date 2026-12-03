@@ -27,13 +27,19 @@ from app.llm import FakeLLMClient, LLMClient, create_llm_client
 from app.safety import SafeExecutor
 from app.safety.executor import ExecutionResult
 from app.storage import MetadataStore
-from app.viz import build_chart
+from app.viz import (
+    ChartType,
+    build_chart_for_type,
+    decide_visualization,
+    validate_and_sanitize_mermaid,
+)
 
 SAMPLE_QUESTIONS: tuple[str, ...] = (
     "What are total sales?",
     "FY 2025 ki total bikri kitna hai?",
     "How many orders in Mumbai?",
     "Show monthly net sales",
+    "Show the database ER diagram",
     "How many customers are there?",
 )
 
@@ -323,7 +329,10 @@ def _render_answer(
     resp: PipelineResponse,
     key_prefix: str,
     meta_store: MetadataStore | None = None,
+    schema: DatabaseSchema | None = None,
 ) -> None:
+    import plotly.graph_objects as go
+
     st.markdown(resp.explanation or "Query completed.")
     if resp.normalized_question:
         st.caption(f"Hinglish normalized: *{resp.normalized_question}*")
@@ -332,15 +341,98 @@ def _render_answer(
     if resp.effective_question != resp.original_question:
         st.caption(f"Rewritten question: *{resp.effective_question}*")
 
-    if resp.execution is not None:
-        df = pd.DataFrame(resp.execution.rows)
-        if not df.empty:
-            st.dataframe(_format_inr_dataframe(df), use_container_width=True)
-            fig = build_chart(resp.execution)
+    viz = resp.visualization or decide_visualization(
+        resp.effective_question, resp.execution, schema=schema
+    )
+    df = pd.DataFrame(resp.execution.rows) if (resp.execution is not None and resp.execution.rows) else pd.DataFrame()
+    has_rows = not df.empty
+    has_charts = bool(viz.charts) and has_rows
+
+    if has_charts:
+        c_view, c_type = st.columns([2, 1], vertical_alignment="bottom")
+        with c_view:
+            view_mode = st.segmented_control(
+                "View",
+                options=["Chart & Table", "Chart", "Table"],
+                default="Chart & Table",
+                key=f"view_{key_prefix}",
+            )
+        with c_type:
+            chart_override = st.selectbox(
+                "Chart Type",
+                options=["Auto", "bar", "horizontal_bar", "line", "area", "pie", "donut", "scatter", "histogram"],
+                index=0,
+                key=f"ctype_{key_prefix}",
+            )
+    else:
+        view_mode = "Table"
+        chart_override = "Auto"
+
+    if has_charts and view_mode in ("Chart & Table", "Chart"):
+        for c_idx, spec in enumerate(viz.charts):
+            fig = None
+            if chart_override != "Auto" and resp.execution is not None:
+                fig = build_chart_for_type(
+                    resp.execution,
+                    chart_override,  # type: ignore[arg-type]
+                    y_col=spec.y_col,
+                )
+            if fig is None and spec.figure_dict:
+                fig = go.Figure(spec.figure_dict)
             if fig is not None:
-                st.plotly_chart(fig, use_container_width=True, key=f"chart_{key_prefix}")
-        else:
+                st.plotly_chart(
+                    fig,
+                    width="stretch",
+                    config={
+                        "displaylogo": False,
+                        "scrollZoom": False,
+                        "toImageButtonOptions": {
+                            "format": "png",
+                            "filename": f"clarifysql_chart_{key_prefix}_{c_idx}",
+                            "scale": 2,
+                        },
+                    },
+                    alt=spec.alt or spec.title,
+                    key=f"chart_{key_prefix}_{c_idx}",
+                )
+                d1, d2 = st.columns([1, 3], vertical_alignment="center")
+                with d1:
+                    st.download_button(
+                        "Download Chart (HTML)",
+                        data=fig.to_html(include_plotlyjs="cdn"),
+                        file_name=f"clarifysql_chart_{key_prefix}_{c_idx}.html",
+                        mime="text/html",
+                        key=f"dl_chart_{key_prefix}_{c_idx}",
+                    )
+                with d2:
+                    st.caption("Use the camera icon in the chart toolbar to download a PNG image.")
+
+    if resp.execution is not None:
+        if has_rows and view_mode in ("Chart & Table", "Table"):
+            st.dataframe(
+                _format_inr_dataframe(df),
+                width="stretch",
+                alt="Query results table",
+            )
+            st.download_button(
+                "Download Data (CSV)",
+                data=df.to_csv(index=False).encode("utf-8"),
+                file_name=f"clarifysql_data_{key_prefix}.csv",
+                mime="text/csv",
+                key=f"dl_csv_{key_prefix}",
+            )
+        elif not has_rows:
             st.info("Query returned 0 rows.")
+
+    if viz.diagram is not None:
+        st.markdown(f"**{viz.diagram.title}**")
+        try:
+            safe_mermaid = validate_and_sanitize_mermaid(viz.diagram.mermaid_source)
+            st.mermaid_chart(safe_mermaid, width="stretch", alt=viz.diagram.alt)
+            with st.expander("Mermaid Diagram Source"):
+                st.code(safe_mermaid, language="mermaid")
+        except Exception as exc:
+            st.warning(f"Could not render Mermaid diagram safely: {exc}")
 
     if resp.sql:
         with st.expander("Executed SQL (read-only & sqlglot-validated)"):
@@ -397,14 +489,14 @@ def _render_clarification(
                 if opt.preview.sample_rows:
                     st.dataframe(
                         pd.DataFrame(opt.preview.sample_rows),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
             with col_btn:
                 if st.button(
                     "Select",
                     key=f"clarify_{msg_idx}_{opt.option_id}",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     with st.spinner("Rewriting question and executing final query..."):
                         resolved = engine.resolve_clarification(
@@ -454,6 +546,11 @@ def _run_question(
             if base.status == "ok"
             else None
         )
+        viz = (
+            decide_visualization(question, exec_res, schema=schema)
+            if base.status == "ok"
+            else None
+        )
         return PipelineResponse(
             status=status_map[base.status],
             original_question=question,
@@ -461,6 +558,7 @@ def _run_question(
             sql=base.validated_sql or base.raw_sql,
             execution=exec_res,
             explanation=base.reasoning,
+            visualization=viz,
             error=base.error,
         )
     return engine.ask(question)
@@ -496,7 +594,7 @@ def main() -> None:
         st.divider()
         st.subheader("Sample Questions")
         for sample_q in SAMPLE_QUESTIONS:
-            if st.button(sample_q, use_container_width=True):
+            if st.button(sample_q, width="stretch"):
                 st.session_state.pending_question = sample_q
 
         st.divider()
@@ -524,7 +622,9 @@ def main() -> None:
                 continue
             resp: PipelineResponse = msg["response"]
             if resp.status == "answered":
-                _render_answer(resp, key_prefix=str(idx), meta_store=meta_store)
+                _render_answer(
+                    resp, key_prefix=str(idx), meta_store=meta_store, schema=schema
+                )
             elif resp.status == "needs_clarification":
                 _render_clarification(resp, engine, msg_idx=idx)
             elif resp.status == "unanswerable":

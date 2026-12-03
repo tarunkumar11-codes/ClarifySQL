@@ -16,6 +16,7 @@ from app.engine import ClarifyEngine, ClarificationPrompt, PipelineResponse
 from app.llm import LLMClient, create_llm_client
 from app.safety import SafeExecutor
 from app.storage import GlossaryEntry, MetadataStore
+from app.viz.charts import decide_visualization
 
 
 class AskRequest(BaseModel):
@@ -83,7 +84,7 @@ class _PendingClarificationStore:
         return self._items.pop(session_id, None)
 
 
-def _baseline_to_pipeline(res: Any) -> AskResponse:
+def _baseline_to_pipeline(res: Any, schema: DatabaseSchema | None = None) -> AskResponse:
     status_map = {
         "ok": "answered",
         "unanswerable": "unanswerable",
@@ -101,6 +102,11 @@ def _baseline_to_pipeline(res: Any) -> AskResponse:
             row_count=res.row_count,
             truncated=res.truncated,
         )
+    viz = (
+        decide_visualization(res.question, exec_payload, schema=schema)
+        if res.status == "ok"
+        else None
+    )
     return AskResponse(
         status=status_map[res.status],
         original_question=res.question,
@@ -108,6 +114,7 @@ def _baseline_to_pipeline(res: Any) -> AskResponse:
         sql=res.validated_sql or res.raw_sql,
         execution=exec_payload,
         explanation=res.reasoning,
+        visualization=viz,
         error=res.error,
         mode="baseline",
     )
@@ -177,7 +184,7 @@ def create_app(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            return _baseline_to_pipeline(base_res)
+            return _baseline_to_pipeline(base_res, schema=db_schema)
 
         try:
             res = engine.ask(question)

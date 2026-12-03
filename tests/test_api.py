@@ -186,6 +186,16 @@ def test_demo_llm_runs_with_clarify_engine_for_clear_and_ambiguous(
     assert clear.status == "answered"
     assert clear.execution is not None
     assert clear.execution.row_count >= 2
+    assert clear.visualization is not None
+    assert clear.visualization.response_mode == "text_table_chart"
+    assert clear.visualization.charts[0].chart_type == "line"
+
+    er_resp = engine.ask("Show the database ER diagram")
+    assert er_resp.status == "answered"
+    assert er_resp.visualization is not None
+    assert er_resp.visualization.response_mode == "text_diagram"
+    assert er_resp.visualization.diagram is not None
+    assert er_resp.visualization.diagram.diagram_type == "er"
 
     ambig = engine.ask("How many orders in Mumbai?")
     assert ambig.status == "needs_clarification"
