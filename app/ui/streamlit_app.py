@@ -6,6 +6,7 @@ Run from the project root:
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -569,12 +570,43 @@ def _run_question(
     return engine.ask(question)
 
 
+_SECRET_ENV_KEYS = (
+    "LLM_PROVIDER",
+    "GEMINI_API_KEY",
+    "GEMINI_MODEL",
+    "OPENAI_API_KEY",
+    "OPENAI_MODEL",
+    "OLLAMA_MODEL",
+    "DB_URL",
+    "MAX_ROWS",
+    "QUERY_TIMEOUT_S",
+)
+
+
+def _sync_streamlit_secrets_to_env() -> None:
+    """Copy top-level Streamlit Cloud secrets into os.environ for pydantic-settings."""
+    changed = False
+    try:
+        secrets_obj = st.secrets
+        for key in _SECRET_ENV_KEYS:
+            if key in secrets_obj and not os.environ.get(key):
+                val = secrets_obj[key]
+                if val is not None and str(val).strip():
+                    os.environ[key] = str(val).strip()
+                    changed = True
+    except Exception:
+        return
+    if changed:
+        get_settings.cache_clear()
+
+
 def main() -> None:
     """Render the ClarifySQL Streamlit chat application."""
     st.set_page_config(page_title="ClarifySQL", page_icon="🔎", layout="wide")
     st.title("ClarifySQL")
     st.caption("Ask database questions safely with execution-based ambiguity previews.")
 
+    _sync_streamlit_secrets_to_env()
     settings: Settings = get_settings()
     schema, executor = load_schema_and_executor(
         settings.db_url, settings.max_rows, settings.query_timeout_s
