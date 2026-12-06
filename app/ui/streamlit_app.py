@@ -21,6 +21,7 @@ import streamlit as st
 from app.baseline import run_baseline
 from app.config import Settings, get_settings
 from app.db.schema_reader import DatabaseSchema, read_schema
+from app.db.seed import seed_database
 from app.engine import ClarifyEngine, PipelineResponse
 from app.indian.formatting import format_inr, format_inr_compact, is_currency_column
 from app.llm import FakeLLMClient, LLMClient, create_llm_client
@@ -294,6 +295,10 @@ def create_demo_llm() -> FakeLLMClient:
 @st.cache_resource
 def load_schema_and_executor(db_url: str, max_rows: int, timeout_s: int) -> tuple[DatabaseSchema, SafeExecutor]:
     """Load and cache the database schema and read-only SafeExecutor."""
+    if db_url.startswith("sqlite:///") and db_url.endswith("data/shop.db"):
+        shop_path = Path(db_url.removeprefix("sqlite:///"))
+        if not shop_path.exists():
+            seed_database(shop_path)
     schema = read_schema(db_url, sample_limit=3)
     executor = SafeExecutor(
         db_url,
