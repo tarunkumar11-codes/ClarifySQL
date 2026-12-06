@@ -583,19 +583,33 @@ _SECRET_ENV_KEYS = (
 )
 
 
-def _sync_streamlit_secrets_to_env() -> None:
-    """Copy top-level Streamlit Cloud secrets into os.environ for pydantic-settings."""
-    changed = False
+def _flatten_secrets(mapping: object, out: dict[str, str]) -> None:
+    """Recursively collect upper-cased string secrets from nested TOML sections."""
     try:
-        secrets_obj = st.secrets
-        for key in _SECRET_ENV_KEYS:
-            if key in secrets_obj and not os.environ.get(key):
-                val = secrets_obj[key]
-                if val is not None and str(val).strip():
-                    os.environ[key] = str(val).strip()
-                    changed = True
+        items = mapping.items()  # type: ignore[union-attr]
     except Exception:
         return
+    for k, v in items:
+        if isinstance(v, dict) or hasattr(v, "items"):
+            _flatten_secrets(v, out)
+        elif v is not None and str(v).strip():
+            out[str(k).strip().upper()] = str(v).strip()
+
+
+def _sync_streamlit_secrets_to_env() -> None:
+    """Copy Streamlit Cloud secrets (top-level or sectioned, any case) into os.environ."""
+    changed = False
+    flat: dict[str, str] = {}
+    try:
+        secrets_obj = st.secrets.to_dict() if hasattr(st.secrets, "to_dict") else dict(st.secrets)
+        _flatten_secrets(secrets_obj, flat)
+    except Exception:
+        return
+
+    for key in _SECRET_ENV_KEYS:
+        if key in flat and not os.environ.get(key, "").strip():
+            os.environ[key] = flat[key]
+            changed = True
     if changed:
         get_settings.cache_clear()
 
@@ -624,6 +638,14 @@ def main() -> None:
             value=False,
             help="Use deterministic offline responses against data/shop.db without calling a live LLM API.",
         )
+        if not offline_demo:
+            has_key = bool(settings.gemini_api_key or settings.openai_api_key)
+            has_model = bool(settings.gemini_model or settings.openai_model or settings.ollama_model)
+            st.caption(
+                f"Live config: `{settings.llm_provider}` | "
+                f"key: `{'set' if has_key else 'missing'}` | "
+                f"model: `{'set' if has_model else 'missing'}`"
+            )
         if st.button("Clear Chat"):
             st.session_state.messages = []
             st.rerun()
